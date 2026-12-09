@@ -187,10 +187,11 @@ final class Snapshotter {
         var filteredImage: CGImage?
 
         var needsFiltered = true
-        if #available(macOS 15.2, *) {
+        if let displayCreateImage = Self.displayCreateImage {
             needsFiltered = islandFrame != nil && !islandWindows.isEmpty
             group.enter()
-            SCScreenshotManager.captureImage(in: display.frame) { image, _ in
+            Self.captureQueue.async {
+                let image = displayCreateImage(displayID)?.takeRetainedValue()
                 DispatchQueue.main.async {
                     screenImage = image
                     group.leave()
@@ -268,6 +269,13 @@ final class Snapshotter {
     }
 
     // MARK: - Capture below the overlay
+
+    private typealias DisplayCreateImageFn = @convention(c) (CGDirectDisplayID) -> Unmanaged<CGImage>?
+
+    private static let displayCreateImage: DisplayCreateImageFn? = {
+        guard let pointer = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGDisplayCreateImage") else { return nil }
+        return unsafeBitCast(pointer, to: DisplayCreateImageFn.self)
+    }()
 
     private typealias WindowListImageFn = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
 
