@@ -82,7 +82,7 @@ Open **Settings…** from the menu bar icon to choose one. Each has a small movi
 - **Dock and menu bar move with the space:** on, they are part of each screen. Off, they stay in place as in macOS.
 - **Rounded corners:** each screen gets the corner shape of your display.
 
-The macOS keyboard shortcuts for "move left a space" and "move right a space" use the chosen transition too.
+The macOS keyboard shortcuts for "move left a space" and "move right a space" use the chosen transition too. When a full-screen Space is active or adjacent, macOS handles swipes and shortcuts with its own transition.
 
 ## How it works
 

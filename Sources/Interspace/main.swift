@@ -33,6 +33,7 @@ private func diagnose() {
         let size = "\(Int(screen.frame.width))x\(Int(screen.frame.height)) @\(screen.backingScaleFactor)x"
         if let layout = Spaces.layout(for: screen) {
             print("Screen \(screen.displayID) (\(size)): \(layout.spaceIDs.count) spaces, current index \(layout.currentIndex), ids \(layout.spaceIDs)")
+            print("  Native Space input: \(Spaces.usesNativeInput(on: screen.displayID))")
         } else {
             print("Screen \(screen.displayID) (\(size)): no space information")
         }

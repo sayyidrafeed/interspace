@@ -4,6 +4,7 @@ import CoreGraphics
 /// Turns raw touch frames into a horizontal three (or four) finger drag.
 /// All distances are fractions of the trackpad width; positive is to the right.
 final class SwipeRecognizer {
+    var shouldTrack: (() -> Bool)?
     /// Three fingers are down, direction not known yet.
     var onArm: (() -> Void)?
     /// The touch ended, or became something else, before a horizontal drag started.
@@ -41,7 +42,7 @@ final class SwipeRecognizer {
         case .idle:
             guard count >= Self.fingerRange.lowerBound else { return }
             device = frame.device
-            guard count <= Self.fingerRange.upperBound else {
+            guard count <= Self.fingerRange.upperBound, shouldTrack?() != false else {
                 state = .ignored
                 return
             }
@@ -69,6 +70,11 @@ final class SwipeRecognizer {
             let dx = centroid.x - start.x
             let dy = centroid.y - start.y
             if abs(dx) >= Config.directionSlop, abs(dx) > abs(dy) * 1.2 {
+                guard shouldTrack?() != false else {
+                    state = .ignored
+                    onDisarm?()
+                    return
+                }
                 state = .active
                 // Measure from here so the first frame does not jump by the slop distance.
                 origin = centroid.x

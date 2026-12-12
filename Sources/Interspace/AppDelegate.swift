@@ -55,6 +55,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         SpaceShortcuts.onStep = { [weak self] step in
             self?.controller.keyboardStep(step)
         }
+        ds_set_native_input_check { displayID in
+            Spaces.usesNativeInput(on: displayID)
+        }
 
         MultitouchMonitor.shared.onFrame = { [weak self] frame in
             self?.controller.handle(frame)
