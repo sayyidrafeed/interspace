@@ -56,7 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.controller.keyboardStep(step)
         }
         ds_set_native_input_check { displayID in
-            Spaces.usesNativeInput(on: displayID)
+            MissionControl.isVisible || Spaces.usesNativeInput(on: displayID)
         }
 
         MultitouchMonitor.shared.onFrame = { [weak self] frame in
