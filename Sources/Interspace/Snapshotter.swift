@@ -191,7 +191,7 @@ final class Snapshotter {
             needsFiltered = islandFrame != nil && !islandWindows.isEmpty
             group.enter()
             Self.captureQueue.async {
-                let image = displayCreateImage(displayID)?.takeRetainedValue()
+                let image = (displayCreateImage(displayID)?.takeRetainedValue()).map { Self.copy(of: $0) ?? $0 }
                 DispatchQueue.main.async {
                     screenImage = image
                     group.leave()
@@ -213,7 +213,7 @@ final class Snapshotter {
 
         group.notify(queue: .main) { [weak self] in
             guard let self else { return }
-            guard let image = screenImage ?? filteredImage else {
+            guard let image = screenImage ?? filteredImage.map({ Self.copy(of: $0) ?? $0 }) else {
                 // The display and window lists can be stale after a display change.
                 self.displays[displayID] = nil
                 self.finish(displayID, nil, number)
@@ -254,6 +254,7 @@ final class Snapshotter {
     }
 
     /// The same pixels in memory of their own.
+    /// A display capture is backed by a WindowServer surface that stays charged to WindowServer while the image lives.
     private static func copy(of image: CGImage) -> CGImage? {
         guard let colorSpace = image.colorSpace, colorSpace.model == .rgb, image.bitsPerComponent == 8,
               let context = CGContext(
