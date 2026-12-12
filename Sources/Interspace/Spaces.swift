@@ -25,6 +25,11 @@ extension NSScreen {
 
 /// Read-only access to the space list through private CoreGraphics services.
 enum Spaces {
+    private struct ManagedSpace {
+        let id: UInt64
+        let isDesktop: Bool
+    }
+
     private typealias MainConnectionFn = @convention(c) () -> Int32
     private typealias CopyManagedDisplaySpacesFn = @convention(c) (Int32, CFString?) -> Unmanaged<CFArray>?
 
@@ -61,6 +66,26 @@ enum Spaces {
     }
 
     static func layout(for screen: NSScreen) -> SpaceLayout? {
+        guard let layout = managedLayout(for: screen.displayID) else { return nil }
+        return SpaceLayout(
+            displayUUID: layout.displayUUID,
+            spaceIDs: layout.spaces.map(\.id),
+            currentIndex: layout.currentIndex,
+            desktopIDs: layout.spaces.filter(\.isDesktop).map(\.id),
+            screen: screen
+        )
+    }
+
+    static func usesNativeInput(on displayID: CGDirectDisplayID) -> Bool {
+        guard let layout = managedLayout(for: displayID) else { return true }
+        let first = max(0, layout.currentIndex - 1)
+        let last = min(layout.spaces.count - 1, layout.currentIndex + 1)
+        return layout.spaces[first...last].contains { !$0.isDesktop }
+    }
+
+    private static func managedLayout(for displayID: CGDirectDisplayID)
+        -> (displayUUID: String, spaces: [ManagedSpace], currentIndex: Int)?
+    {
         guard let mainConnection, let copyManagedDisplaySpaces else { return nil }
         let connection = mainConnection()
         guard connection != 0,
@@ -68,33 +93,24 @@ enum Spaces {
               !displays.isEmpty
         else { return nil }
 
-        let uuid = displayUUID(for: screen)
+        let uuid = displayUUID(for: displayID)
         // With "Displays have separate Spaces" off there is one entry, named "Main".
-        let entry = displays.first { ($0["Display Identifier"] as? String) == uuid } ?? displays[0]
-
-        guard let spaces = entry["Spaces"] as? [[String: Any]] else { return nil }
-        let ids = spaces.compactMap { ($0["id64"] as? NSNumber)?.uint64Value }
-        guard !ids.isEmpty,
-              let current = ((entry["Current Space"] as? [String: Any])?["id64"] as? NSNumber)?.uint64Value,
-              let index = ids.firstIndex(of: current)
+        guard let entry = displays.first(where: { ($0["Display Identifier"] as? String) == uuid })
+                  ?? (displays.count == 1 ? displays.first : nil),
+              let records = entry["Spaces"] as? [[String: Any]],
+              let current = ((entry["Current Space"] as? [String: Any])?["id64"] as? NSNumber)?.uint64Value
         else { return nil }
-
-        let desktops = spaces.compactMap { space -> UInt64? in
-            guard (space["type"] as? NSNumber)?.intValue == 0 else { return nil }
-            return (space["id64"] as? NSNumber)?.uint64Value
+        let spaces = records.compactMap { record -> ManagedSpace? in
+            guard let id = (record["id64"] as? NSNumber)?.uint64Value else { return nil }
+            return ManagedSpace(id: id, isDesktop: (record["type"] as? NSNumber)?.intValue == 0)
         }
+        guard let index = spaces.firstIndex(where: { $0.id == current }) else { return nil }
 
-        return SpaceLayout(
-            displayUUID: (entry["Display Identifier"] as? String) ?? uuid ?? "Main",
-            spaceIDs: ids,
-            currentIndex: index,
-            desktopIDs: desktops,
-            screen: screen
-        )
+        return ((entry["Display Identifier"] as? String) ?? uuid ?? "Main", spaces, index)
     }
 
-    private static func displayUUID(for screen: NSScreen) -> String? {
-        guard let uuid = CGDisplayCreateUUIDFromDisplayID(screen.displayID)?.takeRetainedValue() else { return nil }
+    private static func displayUUID(for displayID: CGDirectDisplayID) -> String? {
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue() else { return nil }
         return CFUUIDCreateString(nil, uuid) as String?
     }
 }

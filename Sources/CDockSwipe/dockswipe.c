@@ -93,6 +93,7 @@ static atomic_bool gSuppress = false;
 static atomic_bool gTracking = false;
 static atomic_uint gSyntheticToPass = 0;
 static _Atomic(CFAbsoluteTime) gLastPostTime = 0;
+static _Atomic(DSNativeInputCheck) gNativeInputCheck = NULL;
 // Main thread only.
 static int gNaturalScrolling = -1;
 
@@ -377,6 +378,27 @@ bool ds_post_switch(DSDirection direction) {
 
 // MARK: - Tap
 
+void ds_set_native_input_check(DSNativeInputCheck check) {
+    atomic_store(&gNativeInputCheck, check);
+}
+
+bool ds_uses_native_input(void) {
+    DSNativeInputCheck check = atomic_load(&gNativeInputCheck);
+    if (!check) return false;
+
+    CGEventRef cursor = CGEventCreate(NULL);
+    if (!cursor) return true;
+    CGPoint point = CGEventGetLocation(cursor);
+    CFRelease(cursor);
+
+    CGDirectDisplayID display;
+    uint32_t count;
+    if (CGGetDisplaysWithPoint(point, 1, &display, &count) != kCGErrorSuccess || count == 0) {
+        display = CGMainDisplayID();
+    }
+    return check(display);
+}
+
 static CGEventRef tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
     (void)proxy;
     (void)refcon;
@@ -431,9 +453,11 @@ static CGEventRef tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventR
 
         int64_t phase = CGEventGetIntegerValueField(event, kCGEventGesturePhase);
         switch (phase) {
-        case kCGSGesturePhaseBegan:
-            atomic_store(&gTracking, true);
-            return NULL;
+        case kCGSGesturePhaseBegan: {
+            bool suppress = !ds_uses_native_input();
+            atomic_store(&gTracking, suppress);
+            return suppress ? NULL : event;
+        }
 
         case kCGSGesturePhaseEnded:
             if (!atomic_exchange(&gTracking, false)) return event;
@@ -572,10 +596,15 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
         if (wanted < 0 || code != wanted || flags != atomic_load(&gKeyFlags[direction])) {
             continue;
         }
-        atomic_store(&gKeyHeld[direction], true);
         // A key that is held down sends the press again and again. Only the first one is a step.
         bool isRepeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
-        if (!isRepeat && gKeyHandler) {
+        if (isRepeat) {
+            return atomic_load(&gKeyHeld[direction]) ? NULL : event;
+        }
+        if (ds_uses_native_input()) return event;
+
+        atomic_store(&gKeyHeld[direction], true);
+        if (gKeyHandler) {
             gKeyHandler(direction == 0 ? DSDirectionLeft : DSDirectionRight);
         }
         return NULL;

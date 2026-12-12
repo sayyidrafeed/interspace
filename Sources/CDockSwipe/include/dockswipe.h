@@ -11,6 +11,10 @@ typedef enum {
 /** Installs the session event tap. Needs Accessibility permission. Safe to call again. */
 bool ds_tap_install(void);
 
+typedef bool (*DSNativeInputCheck)(unsigned int displayID);
+void ds_set_native_input_check(DSNativeInputCheck check);
+bool ds_uses_native_input(void);
+
 /** When true, real trackpad horizontal Dock swipes are swallowed so the system animation never starts. */
 void ds_tap_set_suppress(bool suppress);
 

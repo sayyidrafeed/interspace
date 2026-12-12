@@ -135,6 +135,13 @@ final class TransitionController {
     private var tourOriginSample: [UInt8]?
 
     init() {
+        recognizer.shouldTrack = { [weak self] in
+            guard ds_uses_native_input() else { return true }
+            self?.lastSwitch = nil
+            self?.didSwitch = false
+            self?.abort()
+            return false
+        }
         recognizer.onArm = { [weak self] in self?.arm() }
         recognizer.onBegin = { [weak self] in self?.begin() }
         recognizer.onChange = { [weak self] dx in self?.change(dx) }
