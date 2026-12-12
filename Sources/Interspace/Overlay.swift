@@ -185,7 +185,11 @@ final class Overlay {
         let current = Spaces.spaces(ofWindow: panel.windowNumber)
         // Empty means the window was never on screen, and then there is nothing to repair.
         guard !current.isEmpty, !Set(current).isSuperset(of: desktopIDs) else { return false }
+        replacePanel()
+        return true
+    }
 
+    private func replacePanel() {
         let old = panel
         let fresh = Self.makePanel()
         let view = old.contentView
@@ -201,7 +205,6 @@ final class Overlay {
         }
         old.orderOut(nil)
         old.close()
-        return true
     }
 
     /// For a capture of everything below the overlay.
@@ -389,12 +392,15 @@ final class Overlay {
     }
 
     func hide() {
+        // Release the screen-size images while the window is still on screen, so WindowServer sees it.
+        setCards { _ in .none }
+        CATransaction.flush()
         panel.orderOut(nil)
         showLoader(nil)
         // The alpha stays as it is. `present()` sets it, so a hidden window can never show at full alpha.
         isVisible = false
-        // Release the screen-size images.
-        setCards { _ in .none }
+        // WindowServer keeps render state for a window as long as it exists.
+        replacePanel()
     }
 
     /// The radius of the physical display corners, in points. macOS reports it through a private property.
