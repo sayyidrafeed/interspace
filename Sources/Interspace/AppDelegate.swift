@@ -24,9 +24,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private let log = Logger(subsystem: "com.cnrad.interspace", category: "state")
     private var lastStatus = ""
-    private var didCaptureSpaces = false
-    /// The kind of image the spaces were captured as: with the Dock in it, or without.
-    private var capturedWithDock: Bool?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // The notice comes before the value changes, so read it one step later.
@@ -115,18 +112,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         controller.isEnabled = active
-        // The images of the other spaces are of the wrong kind after this setting changes. Capture them again.
-        if capturedWithDock != settings.dockMovesWithSpace {
-            capturedWithDock = settings.dockMovesWithSpace
-            didCaptureSpaces = false
-        }
-        // Instant draws nothing and needs no images. They are taken when a drawn transition is chosen.
-        if active, settings.transition.isDrawn, !didCaptureSpaces, Config.captureSpacesAtLaunch {
-            didCaptureSpaces = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-                self?.controller.captureAllSpaces()
-            }
-        }
         ds_tap_set_suppress(active)
         // The keyboard shortcuts get the same transition as the swipe. Read again each time: the user can
         // change the shortcuts in System Settings.
@@ -241,7 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(update)
         menu.addItem(.separator())
 
-        let capture = actionItem("Capture All Spaces Again", #selector(captureSpaces))
+        let capture = actionItem("Capture All Spaces", #selector(captureSpaces))
         capture.isEnabled = controller.isEnabled
         menu.addItem(capture)
 
