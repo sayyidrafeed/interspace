@@ -29,13 +29,16 @@ private func diagnose() {
     monitor.stop()
 
     print("Space list API: \(Spaces.isAvailable)")
+    print("SkyLight instant jump available: \(Spaces.canJumpDirectly)")
+    print("Swipe fingers: \(SwipeFingers.description)")
+    print("Mission Control mode: SkyLight Jump (C)")
     let missionControlVisible = MissionControl.isVisible
     print("Mission Control visible: \(missionControlVisible)")
     for screen in NSScreen.screens {
         let size = "\(Int(screen.frame.width))x\(Int(screen.frame.height)) @\(screen.backingScaleFactor)x"
         if let layout = Spaces.layout(for: screen) {
             print("Screen \(screen.displayID) (\(size)): \(layout.spaceIDs.count) spaces, current index \(layout.currentIndex), ids \(layout.spaceIDs)")
-            print("  Native Space input: \(missionControlVisible || Spaces.usesNativeInput(on: screen.displayID))")
+            print("  Native Space input (fullscreen): \(Spaces.usesNativeInput(on: screen.displayID))")
         } else {
             print("Screen \(screen.displayID) (\(size)): no space information")
         }

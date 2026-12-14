@@ -5,13 +5,11 @@ import CoreGraphics
 /// All distances are fractions of the trackpad width; positive is to the right.
 final class SwipeRecognizer {
     var shouldTrack: (() -> Bool)?
-    /// Three fingers are down, direction not known yet.
+    var fingerRangeProvider: () -> ClosedRange<Int>? = { SwipeFingers.range }
     var onArm: (() -> Void)?
-    /// The touch ended, or became something else, before a horizontal drag started.
     var onDisarm: (() -> Void)?
-    var onBegin: (() -> Void)?
+    var onBegin: ((_ initialDX: CGFloat) -> Void)?
     var onChange: ((_ dx: CGFloat) -> Void)?
-    /// `velocity` is trackpad widths per second. `cancelled` means the drag must snap back.
     var onEnd: ((_ velocity: CGFloat, _ cancelled: Bool) -> Void)?
 
     private enum State {
@@ -22,7 +20,7 @@ final class SwipeRecognizer {
         case ignored
     }
 
-    private static let fingerRange = 3...4
+    private var fingerRange: ClosedRange<Int> = 3...4
 
     private var state = State.idle
     private var device: UInt = 0
@@ -40,9 +38,10 @@ final class SwipeRecognizer {
 
         switch state {
         case .idle:
-            guard count >= Self.fingerRange.lowerBound else { return }
+            guard let range = fingerRangeProvider(), count >= range.lowerBound else { return }
+            fingerRange = range
             device = frame.device
-            guard count <= Self.fingerRange.upperBound, shouldTrack?() != false else {
+            guard count <= fingerRange.upperBound, shouldTrack?() != false else {
                 state = .ignored
                 return
             }
@@ -52,12 +51,12 @@ final class SwipeRecognizer {
             onArm?()
 
         case .pending:
-            if count < Self.fingerRange.lowerBound {
+            if count < fingerRange.lowerBound {
                 state = .idle
                 onDisarm?()
                 return
             }
-            if count > Self.fingerRange.upperBound {
+            if count > fingerRange.upperBound {
                 state = .ignored
                 onDisarm?()
                 return
@@ -76,25 +75,23 @@ final class SwipeRecognizer {
                     return
                 }
                 state = .active
-                // Measure from here so the first frame does not jump by the slop distance.
                 origin = centroid.x
                 lastDX = 0
                 history = [(frame.timestamp, 0)]
-                onBegin?()
+                onBegin?(dx)
             } else if abs(dy) >= Config.directionSlop {
                 state = .ignored
                 onDisarm?()
             }
 
         case .active:
-            if count < Self.fingerRange.lowerBound {
-                // The lift frame is not used for position: the centroid jumps when a finger leaves.
+            if count < fingerRange.lowerBound {
                 let velocity = releaseVelocity(at: frame.timestamp)
                 state = .idle
                 onEnd?(velocity, false)
                 return
             }
-            if count > Self.fingerRange.upperBound {
+            if count > fingerRange.upperBound {
                 state = .ignored
                 onEnd?(0, true)
                 return
@@ -112,7 +109,7 @@ final class SwipeRecognizer {
             onChange?(dx)
 
         case .ignored:
-            if count < Self.fingerRange.lowerBound {
+            if count < fingerRange.lowerBound {
                 state = .idle
             }
         }

@@ -1,4 +1,5 @@
 import AppKit
+import CDockSwipe
 
 /// The ordered spaces of one display.
 struct SpaceLayout {
@@ -63,6 +64,21 @@ enum Spaces {
 
     static var isAvailable: Bool {
         mainConnection != nil && copyManagedDisplaySpaces != nil
+    }
+
+    static var canJumpDirectly: Bool {
+        ds_skylight_jump_available()
+    }
+
+    static func jumpToSpace(at index: Int, in layout: SpaceLayout) -> Bool {
+        guard layout.spaceIDs.indices.contains(index) else { return false }
+        let target = layout.spaceIDs[index]
+        let others = layout.spaceIDs.filter { $0 != target }
+        return layout.displayUUID.withCString { uuid in
+            others.withUnsafeBufferPointer { buffer in
+                ds_skylight_jump_to_space(uuid, target, buffer.baseAddress, buffer.count)
+            }
+        }
     }
 
     static func layout(for screen: NSScreen) -> SpaceLayout? {

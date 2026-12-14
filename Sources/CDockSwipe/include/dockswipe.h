@@ -2,6 +2,8 @@
 #define DOCKSWIPE_H
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 typedef enum {
     DSDirectionLeft = 0,  /* towards the space with the lower index */
@@ -43,5 +45,9 @@ void ds_keys_configure(bool enabled, int leftKeyCode, unsigned long long leftFla
 
 /** True on macOS 27+, where synthetic swipes must carry the raw IOHID payload. */
 bool ds_requires_event_augmentation(void);
+
+bool ds_skylight_jump_available(void);
+bool ds_skylight_jump_to_space(const char *display_uuid, uint64_t target_space,
+                               const uint64_t *hide_spaces, size_t hide_count);
 
 #endif

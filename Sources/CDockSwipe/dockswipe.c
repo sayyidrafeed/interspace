@@ -32,6 +32,8 @@
 #include <ApplicationServices/ApplicationServices.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach_time.h>
+#include <math.h>
+#include <os/log.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -39,6 +41,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <time.h>
 
 // MARK: - Private event constants
 
@@ -80,22 +83,32 @@ static const double kMinimalProgress = 0.000016;
 // The fling on the ended phase is what commits the switch on macOS 27 (16.16 fixed point, max ~32767).
 static const double kModernFlingVelocity = 9999.0;
 static const double kLegacyVelocity = 2000.0;
-// Our own events come back through the tap within milliseconds of being posted.
-static const CFTimeInterval kSyntheticWindow = 1.0;
+static const uint64_t kNanosecondsPerSecond = 1000000000ull;
+static const uint64_t kSyntheticWindow = kNanosecondsPerSecond;
+static const uint64_t kTrackingStale = kNanosecondsPerSecond / 2;
+static const int64_t kOwnEventMark = 0x49535043; // "ISPC"
+static const double kOwnProgressLimit = 0.00004;
 
 // MARK: - State
 
-// The gesture tap is on a thread of its own, so a busy main thread never holds back the gesture events
-// of other apps. The main thread posts the swipes and sets `gSuppress`; the tap thread reads them.
-// Everything the two threads share is atomic.
 static CFMachPortRef gTap = NULL;
 static atomic_bool gSuppress = false;
 static atomic_bool gTracking = false;
-static atomic_uint gSyntheticToPass = 0;
-static _Atomic(CFAbsoluteTime) gLastPostTime = 0;
+static _Atomic(uint64_t) gTrackedAt = 0;
+static atomic_uint gDockToPass = 0;
+static atomic_uint gCompanionToPass = 0;
+static _Atomic(uint64_t) gLastPostAt = 0;
+static atomic_bool gOwnDockKnown = false;
+static atomic_bool gOwnCompanionKnown = false;
+static atomic_bool gMarkSeen = false;
+static uint64_t gLastInterleaveLog = 0;
+static os_log_t gLog = NULL;
 static _Atomic(DSNativeInputCheck) gNativeInputCheck = NULL;
-// Main thread only.
 static int gNaturalScrolling = -1;
+
+static uint64_t now_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
 
 // MARK: - macOS 27 payload
 
@@ -256,9 +269,10 @@ static CGEventRef augment_event(CGEventRef event) {
 }
 
 bool ds_requires_event_augmentation(void) {
-    static int cached = -1;
-    if (cached != -1) {
-        return cached;
+    static atomic_int cached = -1;
+    int value = atomic_load(&cached);
+    if (value != -1) {
+        return value;
     }
 
     char version[32] = {0};
@@ -266,12 +280,13 @@ bool ds_requires_event_augmentation(void) {
     int major = 0;
     if (sysctlbyname("kern.osproductversion", version, &size, NULL, 0) != 0 ||
         sscanf(version, "%d", &major) < 1) {
-        cached = 0;
+        atomic_store(&cached, 0);
         return false;
     }
 
-    cached = (major >= 27) ? 1 : 0;
-    return cached;
+    value = (major >= 27) ? 1 : 0;
+    atomic_store(&cached, value);
+    return value;
 }
 
 // MARK: - Posting
@@ -331,10 +346,13 @@ static bool post_modern(int phase, DSDirection direction) {
         return false;
     }
     CGEventSetIntegerValueField(companion, kCGSEventTypeField, kCGSEventGesture);
+    // Mark after serialization so the tap distinguishes synthetic switches from user gestures.
+    CGEventSetIntegerValueField(augmented, kCGEventSourceUserData, kOwnEventMark);
+    CGEventSetIntegerValueField(companion, kCGEventSourceUserData, kOwnEventMark);
 
     if (gTap) {
-        // Before the events are posted: the tap thread can get them at once.
-        atomic_fetch_add(&gSyntheticToPass, 2);
+        atomic_fetch_add(&gDockToPass, 1);
+        atomic_fetch_add(&gCompanionToPass, 1);
     }
     CGEventPost(kCGSessionEventTap, augmented);
     CGEventPost(kCGSessionEventTap, companion);
@@ -370,7 +388,7 @@ static bool post_phase(int phase, DSDirection direction) {
 
 bool ds_post_switch(DSDirection direction) {
     // All three phases are needed; with only began + ended Mission Control breaks.
-    atomic_store(&gLastPostTime, CFAbsoluteTimeGetCurrent());
+    atomic_store(&gLastPostAt, now_ns());
     return post_phase(kCGSGesturePhaseBegan, direction)
         && post_phase(kCGSGesturePhaseChanged, direction)
         && post_phase(kCGSGesturePhaseEnded, direction);
@@ -399,36 +417,77 @@ bool ds_uses_native_input(void) {
     return check(display);
 }
 
+static void expire_count(atomic_uint *count) {
+    unsigned int pending = atomic_load(count);
+    if (pending == 0) return;
+    uint64_t posted = atomic_load(&gLastPostAt);
+    uint64_t now = now_ns();
+    if (now > posted && now - posted > kSyntheticWindow) {
+        atomic_compare_exchange_strong(count, &pending, 0);
+    }
+}
+
+static bool take_one(atomic_uint *count) {
+    unsigned int pending = atomic_load(count);
+    while (pending > 0) {
+        if (atomic_compare_exchange_weak(count, &pending, pending - 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_own_event(CGEventRef event, bool isDock, bool *byMark) {
+    *byMark = CGEventGetIntegerValueField(event, kCGEventSourceUserData) == kOwnEventMark;
+    if (*byMark) {
+        atomic_store(&gMarkSeen, true);
+        return true;
+    }
+    if (!isDock || atomic_load(&gMarkSeen) || atomic_load(&gDockToPass) == 0) return false;
+    if ((uint32_t)CGEventGetIntegerValueField(event, kCGEventGestureHIDType) != kIOHIDEventTypeDockSwipe) return false;
+    double progress = fabs(CGEventGetDoubleValueField(event, kCGEventGestureSwipeProgress));
+    return progress > 0.0 && progress <= kOwnProgressLimit;
+}
+
 static CGEventRef tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
     (void)proxy;
     (void)refcon;
 
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         if (gTap) CGEventTapEnable(gTap, true);
-        // Anything posted while the tap was disabled never reaches us.
-        atomic_store(&gSyntheticToPass, 0);
+        atomic_store(&gDockToPass, 0);
+        atomic_store(&gCompanionToPass, 0);
         return event;
     }
 
     uint32_t eventType = (uint32_t)CGEventGetIntegerValueField(event, kCGSEventTypeField);
-    bool isGestureEvent = (eventType == kCGSEventDockControl || eventType == kCGSEventGesture);
+    bool isDock = (eventType == kCGSEventDockControl);
+    bool isGestureEvent = isDock || eventType == kCGSEventGesture;
 
-    // A count left over after the burst would let real swipes slip past the suppression.
-    // The count is read before the time. If the main thread posts a new swipe between the two reads, the
-    // time is new and nothing is cleared. If it posts after them, the count has changed and the exchange
-    // fails. So a swipe that is being posted now never loses its count.
-    unsigned int pending = atomic_load(&gSyntheticToPass);
-    if (pending > 0 && CFAbsoluteTimeGetCurrent() - atomic_load(&gLastPostTime) > kSyntheticWindow) {
-        atomic_compare_exchange_strong(&gSyntheticToPass, &pending, 0);
-    }
-
-    // On macOS 27 our own swipes re-enter the tap with sourcePid == 0, so count them out.
+    // On macOS 27 synthetic swipes re-enter with sourcePid == 0, so match by mark first.
     if (isGestureEvent) {
-        pending = atomic_load(&gSyntheticToPass);
-        while (pending > 0) {
-            // On failure `pending` gets the current count, and the loop tries again.
-            if (atomic_compare_exchange_weak(&gSyntheticToPass, &pending, pending - 1)) {
-                return event;
+        atomic_uint *count = isDock ? &gDockToPass : &gCompanionToPass;
+        atomic_bool *known = isDock ? &gOwnDockKnown : &gOwnCompanionKnown;
+        expire_count(count);
+        bool byMark = false;
+        if (is_own_event(event, isDock, &byMark)) {
+            take_one(count);
+            if (!atomic_exchange(known, true) && gLog) {
+                os_log(gLog, "the tap tells our own %{public}s events from the user's, %{public}s",
+                       isDock ? "Dock" : "gesture", byMark ? "by their mark" : "by their progress");
+            }
+            return event;
+        }
+        if (atomic_load(count) > 0) {
+            if (!atomic_load(known)) {
+                if (take_one(count)) return event;
+            } else {
+                uint64_t now = now_ns();
+                if (now - gLastInterleaveLog > kNanosecondsPerSecond && gLog) {
+                    gLastInterleaveLog = now;
+                    os_log(gLog, "a real %{public}s event came between our own, and is handled as the user's",
+                           isDock ? "Dock" : "gesture");
+                }
             }
         }
     }
@@ -438,7 +497,6 @@ static CGEventRef tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventR
         return event;
     }
 
-    // Real trackpad gesture events have sourcePid == 0 (HID). Leave other synthetic events alone.
     if (isGestureEvent) {
         pid_t sourcePid = (pid_t)CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID);
         if (sourcePid != 0) return event;
@@ -456,14 +514,16 @@ static CGEventRef tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventR
         case kCGSGesturePhaseBegan: {
             bool suppress = !ds_uses_native_input();
             atomic_store(&gTracking, suppress);
+            if (suppress) {
+                atomic_store(&gTrackedAt, now_ns());
+            }
             return suppress ? NULL : event;
         }
 
         case kCGSGesturePhaseEnded:
             if (!atomic_exchange(&gTracking, false)) return event;
             if (ds_requires_event_augmentation()) {
-                // On macOS 27 the Dock needs the real ended event to close its gesture
-                // state. Zero the motion so it does not switch by itself.
+                // On macOS 27 the Dock needs the real ended event to close its gesture state.
                 CGEventSetDoubleValueField(event, kCGEventGestureSwipeProgress, 0.0);
                 CGEventSetDoubleValueField(event, kCGEventGestureSwipeVelocityX, 0.0);
                 CGEventSetDoubleValueField(event, kCGEventGestureSwipeVelocityY, 0.0);
@@ -476,13 +536,21 @@ static CGEventRef tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventR
             return NULL;
 
         default:
-            return atomic_load(&gTracking) ? NULL : event;
+            if (!atomic_load(&gTracking)) return event;
+            atomic_store(&gTrackedAt, now_ns());
+            return NULL;
         }
     }
 
-    // Companion gesture events of a swipe we are swallowing.
+    // Drop companion gesture events only while a suppressed swipe is actively reporting.
     if (eventType == kCGSEventGesture && atomic_load(&gTracking)) {
-        return NULL;
+        uint64_t tracked = atomic_load(&gTrackedAt);
+        uint64_t now = now_ns();
+        if (now < tracked || now - tracked < kTrackingStale) {
+            atomic_store(&gTrackedAt, now);
+            return NULL;
+        }
+        atomic_store(&gTracking, false);
     }
 
     return event;
@@ -516,6 +584,9 @@ bool ds_tap_install(void) {
         return false;
     }
     gTap = tap;
+    if (!gLog) {
+        gLog = os_log_create("com.cnrad.interspace", "tap");
+    }
 
     pthread_t thread;
     pthread_attr_t attributes;
