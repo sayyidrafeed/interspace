@@ -114,16 +114,9 @@ final class TransitionController {
     private var refreshToken = 0
 
 
-    /// Space indexes still to visit, in order. The last one is the space the visit started on.
-    /// A swipe in the Instant transition is in progress, and it has already switched (or cannot).
     private var instantSwipeActive = false
-    private var instantSwipeFired = false
-    /// The space the Instant swipe started on, the direction of its first movement (+1 or -1),
-    /// and the number of spaces it has gone since, with a sign.
-    private var instantOrigin = 0
-    private var instantDirection = 0
-    private var instantSteps = 0
-    /// Keeps the Dock going to the space the swipe asked for, one step at a time, also after the fingers lift.
+    private var instantUsesSkyLight = false
+    private var instantStepper = InstantStepper()
     private var instantPump: Timer?
 
     private var tourRoute: [Int] = []
@@ -143,7 +136,7 @@ final class TransitionController {
             return false
         }
         recognizer.onArm = { [weak self] in self?.arm() }
-        recognizer.onBegin = { [weak self] in self?.begin() }
+        recognizer.onBegin = { [weak self] initialDX in self?.begin(initialDX: initialDX) }
         recognizer.onChange = { [weak self] dx in self?.change(dx) }
         recognizer.onEnd = { [weak self] velocity, cancelled in self?.end(velocity: velocity, cancelled: cancelled) }
     }
@@ -194,25 +187,34 @@ final class TransitionController {
         AppSettings.shared.transition == .instant
     }
 
+    // Mission Control uses the no-overlay fast switch path so it stays live and never pollutes desktop snapshots.
+    private var usesInstantPath: Bool {
+        isInstant || MissionControl.isVisible
+    }
+
     private func arm() {
-        // Instant draws nothing, so it needs no image.
-        guard Config.captureOnTouchDown, !isInstant, phase == .idle, !overlay.isVisible else { return }
+        guard Config.captureOnTouchDown, !usesInstantPath, phase == .idle, !overlay.isVisible else { return }
         prepare()
     }
 
-    private func begin() {
-        if isInstant, phase == .idle, !overlay.isVisible {
+    private func begin(initialDX: CGFloat) {
+        let inMissionControl = MissionControl.isVisible
+        if (isInstant || inMissionControl), phase == .idle, !overlay.isVisible {
             if instantPump == nil {
-                // Only the list of spaces is needed, to know if there is a space in that direction.
                 layout = currentLayout()
                 setBase(layout?.currentIndex ?? 0)
             }
-            // If the Dock is still on its way from the swipe before, this one goes on from where that one ends.
-            instantOrigin = baseIndex
-            instantDirection = 0
-            instantSteps = 0
-            instantSwipeActive = layout != nil
-            instantSwipeFired = false
+            guard let layout else {
+                instantSwipeActive = false
+                instantUsesSkyLight = false
+                return
+            }
+            instantSwipeActive = true
+            instantUsesSkyLight = inMissionControl && Spaces.canJumpDirectly
+            let initialTravel = Self.progress(forFingerTravel: initialDX)
+            if let wanted = instantStepper.begin(origin: baseIndex, spaceCount: layout.spaceIDs.count, initialTravel: initialTravel) {
+                advanceInstant(to: wanted)
+            }
             return
         }
 
@@ -264,14 +266,23 @@ final class TransitionController {
     func keyboardStep(_ direction: Int) {
         guard isEnabled, direction != 0 else { return }
 
-        if isInstant {
-            guard phase == .idle, !overlay.isVisible, !instantSwipeActive, instantPump == nil,
-                  let layout = currentLayout()
-            else { return }
-            self.layout = layout
-            setBase(layout.currentIndex)
-            _ = postSwitch(direction)
-            self.layout = nil
+        let inMissionControl = MissionControl.isVisible
+        if isInstant || inMissionControl {
+            guard phase == .idle, !overlay.isVisible, !instantSwipeActive else { return }
+            if instantPump == nil {
+                guard let current = currentLayout() else { return }
+                self.layout = current
+                setBase(current.currentIndex)
+            }
+            guard let layout else { return }
+            instantUsesSkyLight = inMissionControl && Spaces.canJumpDirectly
+            let wanted = InstantStepper.clamp(baseIndex + direction, count: layout.spaceIDs.count)
+            guard wanted != baseIndex else {
+                finishInstantIfDone()
+                return
+            }
+            advanceInstant(to: wanted)
+            finishInstantIfDone()
             return
         }
 
@@ -393,52 +404,55 @@ final class TransitionController {
 
     // MARK: - Instant
 
-    /// How far the fingers must come back past a step before that step is undone, in spaces.
-    /// Without it, fingers that rest on the line between two steps would switch back and forth.
-    private static let instantBackMargin: CGFloat = 0.15
-
-    /// `travel` is how far the fingers have moved since the swipe started, in spaces, with the swipe
-    /// sensitivity in it. The first movement switches one space at once. After that, each further whole
-    /// space of travel switches one more, as a scroll does, and travel back undoes them.
-    /// At normal sensitivity a full trackpad width is under one space, so one swipe is one space.
     private func instantChange(_ travel: CGFloat) {
         guard let layout else { return }
-        if !instantSwipeFired {
-            guard travel != 0 else { return }
-            instantSwipeFired = true
-            instantDirection = travel > 0 ? 1 : -1
-        }
-        // In the direction of the first movement. The first step is there at no travel at all.
-        let forward = travel * CGFloat(instantDirection) + 1
-        var steps = instantSteps * instantDirection
-        while forward >= CGFloat(steps + 1) { steps += 1 }
-        while forward < CGFloat(steps) - Self.instantBackMargin { steps -= 1 }
-
-        let wanted = min(max(instantOrigin + steps * instantDirection, 0), layout.spaceIDs.count - 1)
-        // At the first or the last space the count stops too, so the way back starts at once.
-        instantSteps = wanted - instantOrigin
-        guard wanted != baseIndex else { return }
-        baseIndex = wanted
-        pumpDock()
-        if instantPump == nil, dockIndex != baseIndex {
-            // The Dock takes one step at a time. This sends the next one when the step before is done.
-            let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
-                guard let self else { return }
-                self.pumpDock()
-                self.finishInstantIfDone()
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            instantPump = timer
-        }
+        guard let wanted = instantStepper.update(travel: travel, spaceCount: layout.spaceIDs.count, currentBase: baseIndex) else { return }
+        advanceInstant(to: wanted)
     }
 
-    /// Ends the Instant swipe when the fingers are up and the Dock is where the swipe asked.
+    private func advanceInstant(to wanted: Int) {
+        if instantUsesSkyLight, let layout {
+            guard let live = Spaces.layout(for: layout.screen), live.spaceIDs == layout.spaceIDs else {
+                log.notice("the list of spaces changed during a gesture, no switch")
+                return
+            }
+            if Spaces.jumpToSpace(at: wanted, in: layout) {
+                baseIndex = wanted
+                dockIndex = wanted
+                dockPostTime = 0
+                lastSwitch = (layout.displayUUID, layout.spaceIDs, wanted, CACurrentMediaTime())
+                return
+            }
+        }
+        baseIndex = wanted
+        pumpDock()
+        startInstantPumpIfNeeded()
+    }
+
+    private func startInstantPumpIfNeeded() {
+        guard instantPump == nil, dockIndex != baseIndex || dockPostTime > 0 else { return }
+        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.pumpDock()
+            self.finishInstantIfDone()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        instantPump = timer
+    }
+
     private func finishInstantIfDone() {
-        guard !instantSwipeActive, dockIndex == baseIndex || layout == nil else { return }
+        guard !instantSwipeActive else { return }
+        if layout != nil {
+            guard dockIndex == baseIndex else { return }
+            let dockSettled = dockPostTime == 0 || dockIsOn(dockIndex) || CACurrentMediaTime() - dockPostTime > 1.0
+            guard dockSettled else { return }
+        }
         instantPump?.invalidate()
         instantPump = nil
+        instantUsesSkyLight = false
         if phase == .idle, !overlay.isVisible {
             layout = nil
+            dockPostTime = 0
         }
     }
 
@@ -1219,17 +1233,16 @@ final class TransitionController {
         showMenuBarIcon?()
     }
 
-    /// Captures the space we just arrived on, now that the overlay is gone and the desktop is at rest.
-    /// A new swipe cancels it, because a swipe takes its own capture.
     private func refreshCurrentSpace(_ token: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             guard let self, token == self.refreshToken, self.phase == .idle, !self.overlay.isVisible,
+                  !MissionControl.isVisible,
                   let layout = self.currentLayout()
             else { return }
             let spaceID = layout.spaceIDs[layout.currentIndex]
             self.snapshotter.capture(screen: layout.screen, includeDock: AppSettings.shared.dockMovesWithSpace) { [weak self] snapshot in
                 guard let self, let snapshot, token == self.refreshToken, !self.overlay.isVisible,
-                      // The image is of this space only if the space did not change during the capture.
+                      !MissionControl.isVisible,
                       let after = Spaces.layout(for: layout.screen),
                       after.spaceIDs.indices.contains(after.currentIndex),
                       after.spaceIDs[after.currentIndex] == spaceID
@@ -1243,6 +1256,7 @@ final class TransitionController {
     /// Stops everything now, for example when the app is disabled in the middle of a swipe.
     private func abort() {
         instantSwipeActive = false
+        instantUsesSkyLight = false
         instantPump?.invalidate()
         instantPump = nil
         captureToken += 1

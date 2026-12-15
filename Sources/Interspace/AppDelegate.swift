@@ -56,7 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.controller.keyboardStep(step)
         }
         ds_set_native_input_check { displayID in
-            MissionControl.isVisible || Spaces.usesNativeInput(on: displayID)
+            Spaces.usesNativeInput(on: displayID)
         }
 
         MultitouchMonitor.shared.onFrame = { [weak self] frame in
@@ -85,9 +85,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
     }
 
-    /// Turns the transition on only when every part it needs works. If not, the system swipe stays as it is.
     private func evaluate() {
         hasAccessibility = AXIsProcessTrusted()
+        SwipeFingers.refresh()
         let screenRecording = CGPreflightScreenCaptureAccess()
         if screenRecording, !hasScreenRecording {
             controller.prewarm()
@@ -108,7 +108,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let active = settings.transition.isCustom && hasAccessibility && hasScreenRecording && tapInstalled && hasTrackpad
             && Spaces.isAvailable
         let status = "active=\(active) transition=\(settings.transition.rawValue) accessibility=\(hasAccessibility) "
-            + "screenRecording=\(hasScreenRecording) tap=\(tapInstalled) trackpad=\(hasTrackpad) spaces=\(Spaces.isAvailable)"
+            + "screenRecording=\(hasScreenRecording) tap=\(tapInstalled) trackpad=\(hasTrackpad) spaces=\(Spaces.isAvailable) "
+            + "swipe=\(SwipeFingers.description)"
         if status != lastStatus {
             lastStatus = status
             log.notice("\(status, privacy: .public)")
