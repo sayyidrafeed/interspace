@@ -33,6 +33,11 @@ final class SpaceSwitchDelivery {
         var observed: UInt64
         var intent: Intent = .none
         var flight: Flight?
+
+        var inputAnchor: UInt64 {
+            guard let flight, flight.origin == observed else { return observed }
+            return flight.target
+        }
     }
 
     private let now: () -> TimeInterval
@@ -92,8 +97,9 @@ final class SpaceSwitchDelivery {
     func beginSwipe(in layout: SpaceLayout, travel: CGFloat) {
         advance(on: layout) { mission, live in
             var stepper = InstantStepper()
-            let index = stepper.begin(origin: live.currentIndex, spaceCount: live.spaceIDs.count, initialTravel: travel)
-            mission.intent = .swipe(Swipe(stepper: stepper, target: live.spaceIDs[index ?? live.currentIndex]))
+            guard let origin = live.spaceIDs.firstIndex(of: mission.inputAnchor) else { return }
+            let index = stepper.begin(origin: origin, spaceCount: live.spaceIDs.count, initialTravel: travel)
+            mission.intent = .swipe(Swipe(stepper: stepper, target: live.spaceIDs[index ?? origin]))
         }
     }
 
@@ -125,9 +131,7 @@ final class SpaceSwitchDelivery {
                 targets = []
             }
             guard targets.count < Self.shortcutLimit else { return }
-            let actual = live.spaceIDs[live.currentIndex]
-            let inFlight = mission.flight.flatMap { $0.origin == actual ? $0.target : nil }
-            let previous = targets.last ?? inFlight ?? actual
+            let previous = targets.last ?? mission.inputAnchor
             guard let index = live.spaceIDs.firstIndex(of: previous),
                   live.spaceIDs.indices.contains(index + direction)
             else { return }
