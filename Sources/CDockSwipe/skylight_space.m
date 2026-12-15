@@ -103,7 +103,7 @@ bool ds_skylight_jump_to_space(const char *display_uuid, uint64_t target_space,
             return false;
         }
 
-        // Plain SLSShowSpaces/SLSHideSpaces are refused under SIP; bridged WindowManager ops are accepted.
+        // The transaction submits all operations together. The bridge provides no completion callback.
         [gSkyLightBridge performWindowManagementBridgeTransactionUsingBlock:^{
             [gSkyLightBridge performAsynchronousBridgedWindowManagementOperation:showOp];
             [gSkyLightBridge performAsynchronousBridgedWindowManagementOperation:setOp];

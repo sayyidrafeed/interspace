@@ -6,7 +6,9 @@ enum MissionControl {
         let bounds: CGRect
     }
 
-    static var isVisible: Bool {
+    static var isVisible: Bool { isVisible(on: nil) }
+
+    static func isVisible(on display: CGDirectDisplayID?) -> Bool {
         let usesWindowManager: Bool
         let bundleID: String
         if #available(macOS 27, *) {
@@ -23,7 +25,7 @@ enum MissionControl {
               let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
         else { return false }
 
-        let displays = activeDisplayBounds()
+        let displays = display.map { [CGDisplayBounds($0)] } ?? activeDisplayBounds()
         guard !displays.isEmpty else { return false }
 
         let surfaces: [WindowSurface] = windows.compactMap { window in
@@ -41,48 +43,33 @@ enum MissionControl {
     }
 
     static func isVisible(surfaces: [WindowSurface], displays: [CGRect], usesWindowManager: Bool) -> Bool {
-        guard !displays.isEmpty else { return false }
-        if usesWindowManager {
-            // macOS 27+: Mission Control pairs a display-sized ExposeShieldWindow (layer 19) with an on-display Spaces Bar (layer 14).
-            var hasDisplayShield = false
-            var hasSpacesBar = false
-            for surface in surfaces {
-                if surface.layer == 19, coversAnyDisplay(surface.bounds, displays: displays) {
-                    hasDisplayShield = true
-                } else if surface.layer == 14, intersectsAnyDisplay(surface.bounds, displays: displays) {
-                    hasSpacesBar = true
-                }
-            }
-            return hasDisplayShield && hasSpacesBar
-        } else {
-            // macOS 14–26: Mission Control adds extra Dock layer-20 Space bar windows alongside the display-sized layer-18 surface.
-            var layer18Count = 0
-            var displaySizedLayer18Count = 0
-            var layer20Count = 0
-            for surface in surfaces {
-                if surface.layer == 18 {
-                    layer18Count += 1
-                    if coversAnyDisplay(surface.bounds, displays: displays) {
-                        displaySizedLayer18Count += 1
-                    }
-                } else if surface.layer == 20 {
-                    layer20Count += 1
-                }
-            }
-            return displaySizedLayer18Count > 0 && layer20Count > layer18Count
-        }
-    }
-
-    private static func coversAnyDisplay(_ bounds: CGRect, displays: [CGRect]) -> Bool {
-        guard !bounds.isNull, !bounds.isEmpty else { return false }
+        let shieldLayer = usesWindowManager ? 19 : 18
+        let barLayer = usesWindowManager ? 14 : 20
         return displays.contains { display in
-            bounds.intersects(display) && bounds.width >= display.width && bounds.height >= display.height
+            let shields = surfaces.filter { $0.layer == shieldLayer }
+            guard shields.contains(where: { shield in
+                let overlap = shield.bounds.intersection(display)
+                return overlap.width >= display.width * 0.9 && overlap.height >= display.height * 0.9
+            }) else { return false }
+
+            let bars = surfaces.filter { $0.layer == barLayer }
+            if usesWindowManager {
+                return bars.contains { bar in
+                    let overlap = bar.bounds.intersection(display)
+                    return overlap.width >= display.width * 0.75 && overlap.height >= 24
+                }
+            }
+
+            let dockShields = shields.filter { substantiallyOverlaps($0.bounds, display) }
+            let dockBars = bars.filter { substantiallyOverlaps($0.bounds, display) }
+            return dockBars.count > dockShields.count
         }
     }
 
-    private static func intersectsAnyDisplay(_ bounds: CGRect, displays: [CGRect]) -> Bool {
-        guard !bounds.isNull, !bounds.isEmpty else { return false }
-        return displays.contains { bounds.intersects($0) }
+    private static func substantiallyOverlaps(_ surface: CGRect, _ display: CGRect) -> Bool {
+        let overlap = surface.intersection(display)
+        return overlap.width >= 16 && overlap.height >= 16
+            && overlap.width > surface.width * 0.5 && overlap.height > surface.height * 0.5
     }
 
     private static func activeDisplayBounds() -> [CGRect] {
