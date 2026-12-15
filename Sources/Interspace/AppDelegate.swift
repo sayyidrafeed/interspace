@@ -216,9 +216,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         evaluate()
         menu.removeAllItems()
 
-        menu.addItem(infoItem("Mission Control: SkyLight Jump (C)"))
-        menu.addItem(.separator())
-
         let enabled = NSMenuItem(title: "Enable", action: #selector(toggleEnabled), keyEquivalent: "")
         enabled.target = self
         enabled.state = settings.transition.isCustom ? .on : .off
@@ -268,8 +265,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         menu.addItem(.separator())
-        let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Interspace"
-        let quit = NSMenuItem(title: "Quit \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quit = NSMenuItem(title: "Quit Interspace", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quit)
     }
 

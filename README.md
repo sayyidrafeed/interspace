@@ -100,7 +100,7 @@ Quit Interspace and the normal macOS behaviour is back at once.
 - **Private macOS behaviour.** The trackpad data, the synthetic swipe, the list of spaces and one of the screen captures are not public API. A macOS update can break any of them. It is developed and tested on macOS 27 only.
 - **No Mac App Store, not notarized.** That is why macOS stops the downloaded app the first time, and you must allow it in Privacy & Security.
 - **A new desktop** shows your wallpaper the first time you swipe to it. Choose **Capture All Spaces** in the menu to visit the Spaces and capture them behind a frozen picture.
-- **Mission Control.** macOS handles Space swipes and shortcuts while the overview is open.
+- **Mission Control.** Swipes and shortcuts jump directly between Spaces without drawing the overlay.
 - **macOS asks again for Screen Recording** from time to time. That is system policy for every app that captures the screen.
 
 ## Development

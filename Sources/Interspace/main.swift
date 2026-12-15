@@ -31,7 +31,6 @@ private func diagnose() {
     print("Space list API: \(Spaces.isAvailable)")
     print("SkyLight instant jump available: \(Spaces.canJumpDirectly)")
     print("Swipe fingers: \(SwipeFingers.description)")
-    print("Mission Control mode: SkyLight Jump (C)")
     let missionControlVisible = MissionControl.isVisible
     print("Mission Control visible: \(missionControlVisible)")
     for screen in NSScreen.screens {
