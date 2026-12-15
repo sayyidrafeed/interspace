@@ -86,7 +86,7 @@ The macOS keyboard shortcuts for "move left a space" and "move right a space" us
 
 ## How it works
 
-Interspace does not change macOS. The Dock still does desktop space switches (inside Mission Control, Interspace uses SkyLight's bridged space-switch operations when available and falls back to the Dock).
+Interspace does not change macOS. The Dock handles desktop space switches. Inside Mission Control, Interspace first requests a direct Space jump from SkyLight. If SkyLight is unavailable or rejects the request before submitting it, Interspace uses the Dock. A jump that goes unconfirmed is left alone until your next input.
 
 1. An event tap takes the system's swipe events before the Dock sees them, so the built-in animation never starts.
 2. Raw finger positions from the trackpad drive a full-screen overlay that shows pictures of your desktops.
@@ -100,7 +100,7 @@ Quit Interspace and the normal macOS behaviour is back at once.
 - **Private macOS behaviour.** The trackpad data, the synthetic swipe, the list of spaces and one of the screen captures are not public API. A macOS update can break any of them. It is developed and tested on macOS 27 only.
 - **No Mac App Store, not notarized.** That is why macOS stops the downloaded app the first time, and you must allow it in Privacy & Security.
 - **A new desktop** shows your wallpaper the first time you swipe to it. Choose **Capture All Spaces** in the menu to visit the Spaces and capture them behind a frozen picture.
-- **Mission Control.** Swipes and shortcuts jump directly between Spaces without drawing the overlay.
+- **Mission Control.** Swipes and shortcuts request a direct Space jump without drawing the desktop overlay.
 - **macOS asks again for Screen Recording** from time to time. That is system policy for every app that captures the screen.
 
 ## Development
