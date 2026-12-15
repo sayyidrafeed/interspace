@@ -8,11 +8,15 @@ struct InstantStepper {
     private(set) var steps = 0
     private(set) var fired = false
 
-    mutating func begin(origin: Int, spaceCount: Int, initialTravel: CGFloat) -> Int? {
+    mutating func reset(origin: Int) {
         self.origin = origin
         self.direction = 0
         self.steps = 0
         self.fired = false
+    }
+
+    mutating func begin(origin: Int, spaceCount: Int, initialTravel: CGFloat) -> Int? {
+        reset(origin: origin)
         guard initialTravel != 0, spaceCount > 0 else { return nil }
         fired = true
         direction = initialTravel > 0 ? 1 : -1

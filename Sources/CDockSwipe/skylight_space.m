@@ -2,23 +2,31 @@
 
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
-#import <objc/message.h>
-#import <objc/runtime.h>
 #import <pthread.h>
 
+@protocol DSSkyLightSpacesOperation <NSObject>
+- (instancetype)initWithSpaces:(NSArray<NSNumber *> *)spaces;
+@end
+
+@protocol DSSkyLightSetCurrentSpaceOperation <NSObject>
+- (instancetype)initWithDisplayIdentifier:(NSString *)displayIdentifier
+                                  spaceID:(uint64_t)spaceID;
+@end
+
+@protocol DSSkyLightFallbackBridge <NSObject>
+- (void)performAsynchronousBridgedWindowManagementOperation:(id)operation;
+- (void)performWindowManagementBridgeTransactionUsingBlock:(void (^)(void))block;
+@end
+
 typedef struct {
-    id bridge;
     Class showClass;
     Class hideClass;
     Class setCurrentClass;
-    SEL initSpacesSel;
-    SEL initSetCurrentSel;
-    SEL performAsyncSel;
-    SEL performTxSel;
     bool available;
 } SkyLightSpaceState;
 
 static SkyLightSpaceState gSkyLight;
+static id<DSSkyLightFallbackBridge> gSkyLightBridge;
 static pthread_once_t gSkyLightOnce = PTHREAD_ONCE_INIT;
 
 static void init_skylight_bridge(void) {
@@ -32,32 +40,23 @@ static void init_skylight_bridge(void) {
         return;
     }
 
-    SEL initSpacesSel = NSSelectorFromString(@"initWithSpaces:");
-    SEL initSetCurrentSel = NSSelectorFromString(@"initWithDisplayIdentifier:spaceID:");
-    SEL performAsyncSel = NSSelectorFromString(@"performAsynchronousBridgedWindowManagementOperation:");
-    SEL performTxSel = NSSelectorFromString(@"performWindowManagementBridgeTransactionUsingBlock:");
-
-    if (![showClass instancesRespondToSelector:initSpacesSel] ||
-        ![hideClass instancesRespondToSelector:initSpacesSel] ||
-        ![setCurrentClass instancesRespondToSelector:initSetCurrentSel] ||
-        ![bridgeClass instancesRespondToSelector:performAsyncSel] ||
-        ![bridgeClass instancesRespondToSelector:performTxSel]) {
+    if (![showClass instancesRespondToSelector:@selector(initWithSpaces:)] ||
+        ![hideClass instancesRespondToSelector:@selector(initWithSpaces:)] ||
+        ![setCurrentClass instancesRespondToSelector:@selector(initWithDisplayIdentifier:spaceID:)] ||
+        ![bridgeClass instancesRespondToSelector:@selector(performAsynchronousBridgedWindowManagementOperation:)] ||
+        ![bridgeClass instancesRespondToSelector:@selector(performWindowManagementBridgeTransactionUsingBlock:)]) {
         return;
     }
 
-    id bridge = [[bridgeClass alloc] init];
+    id<DSSkyLightFallbackBridge> bridge = [[bridgeClass alloc] init];
     if (!bridge) {
         return;
     }
 
-    gSkyLight.bridge = bridge;
+    gSkyLightBridge = bridge;
     gSkyLight.showClass = showClass;
     gSkyLight.hideClass = hideClass;
     gSkyLight.setCurrentClass = setCurrentClass;
-    gSkyLight.initSpacesSel = initSpacesSel;
-    gSkyLight.initSetCurrentSel = initSetCurrentSel;
-    gSkyLight.performAsyncSel = performAsyncSel;
-    gSkyLight.performTxSel = performTxSel;
     gSkyLight.available = true;
 }
 
@@ -69,7 +68,7 @@ bool ds_skylight_jump_available(void) {
 bool ds_skylight_jump_to_space(const char *display_uuid, uint64_t target_space,
                                const uint64_t *hide_spaces, size_t hide_count) {
     pthread_once(&gSkyLightOnce, init_skylight_bridge);
-    if (!gSkyLight.available || !display_uuid || target_space == 0) {
+    if (!gSkyLight.available || !display_uuid || target_space == 0 || (hide_count > 0 && !hide_spaces)) {
         return false;
     }
 
@@ -87,20 +86,15 @@ bool ds_skylight_jump_to_space(const char *display_uuid, uint64_t target_space,
             }
         }
 
-        typedef id (*InitSpacesFn)(id, SEL, id);
-        typedef id (*InitSetCurrentFn)(id, SEL, id, uint64_t);
-        typedef void (*PerformAsyncFn)(id, SEL, id);
-        typedef void (*PerformTxFn)(id, SEL, void (^)(void));
-
-        id showOp = ((InitSpacesFn)objc_msgSend)([gSkyLight.showClass alloc], gSkyLight.initSpacesSel, showList);
-        id setOp = ((InitSetCurrentFn)objc_msgSend)(
-            [gSkyLight.setCurrentClass alloc], gSkyLight.initSetCurrentSel, displayID, target_space
-        );
+        id showOp = [(id<DSSkyLightSpacesOperation>)[gSkyLight.showClass alloc] initWithSpaces:showList];
+        id setOp = [(id<DSSkyLightSetCurrentSpaceOperation>)[gSkyLight.setCurrentClass alloc]
+            initWithDisplayIdentifier:displayID
+                              spaceID:target_space];
         id hideOp = hideList.count > 0
-            ? ((InitSpacesFn)objc_msgSend)([gSkyLight.hideClass alloc], gSkyLight.initSpacesSel, hideList)
+            ? [(id<DSSkyLightSpacesOperation>)[gSkyLight.hideClass alloc] initWithSpaces:hideList]
             : nil;
 
-        if (!showOp || !setOp) {
+        if (!showOp || !setOp || (hideList.count > 0 && !hideOp)) {
 #if !__has_feature(objc_arc)
             [showOp release];
             [setOp release];
@@ -110,13 +104,13 @@ bool ds_skylight_jump_to_space(const char *display_uuid, uint64_t target_space,
         }
 
         // Plain SLSShowSpaces/SLSHideSpaces are refused under SIP; bridged WindowManager ops are accepted.
-        ((PerformTxFn)objc_msgSend)(gSkyLight.bridge, gSkyLight.performTxSel, ^{
-            ((PerformAsyncFn)objc_msgSend)(gSkyLight.bridge, gSkyLight.performAsyncSel, showOp);
-            ((PerformAsyncFn)objc_msgSend)(gSkyLight.bridge, gSkyLight.performAsyncSel, setOp);
+        [gSkyLightBridge performWindowManagementBridgeTransactionUsingBlock:^{
+            [gSkyLightBridge performAsynchronousBridgedWindowManagementOperation:showOp];
+            [gSkyLightBridge performAsynchronousBridgedWindowManagementOperation:setOp];
             if (hideOp) {
-                ((PerformAsyncFn)objc_msgSend)(gSkyLight.bridge, gSkyLight.performAsyncSel, hideOp);
+                [gSkyLightBridge performAsynchronousBridgedWindowManagementOperation:hideOp];
             }
-        });
+        }];
 
 #if !__has_feature(objc_arc)
         [showOp release];

@@ -86,7 +86,7 @@ The macOS keyboard shortcuts for "move left a space" and "move right a space" us
 
 ## How it works
 
-Interspace does not change macOS. The Dock still does every space switch.
+Interspace does not change macOS. The Dock still does desktop space switches (inside Mission Control, Interspace uses SkyLight's bridged space-switch operations when available and falls back to the Dock).
 
 1. An event tap takes the system's swipe events before the Dock sees them, so the built-in animation never starts.
 2. Raw finger positions from the trackpad drive a full-screen overlay that shows pictures of your desktops.

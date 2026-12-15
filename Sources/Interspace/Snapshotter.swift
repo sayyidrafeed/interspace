@@ -212,18 +212,48 @@ final class Snapshotter {
         }
 
         group.notify(queue: .main) { [weak self] in
-            guard let self else { return }
-            guard let image = screenImage ?? filteredImage.map({ Self.copy(of: $0) ?? $0 }) else {
-                // The display and window lists can be stale after a display change.
-                self.displays[displayID] = nil
-                self.finish(displayID, nil, number)
+            guard let self, self.running[displayID] == number else { return }
+            if let screenImage {
+                var snapshot = Snapshot(image: screenImage)
+                if let filteredImage, let islandFrame {
+                    Self.addPatch(to: &snapshot, from: filteredImage, islandFrame: islandFrame, scale: scale)
+                }
+                self.finish(displayID, snapshot, number)
                 return
             }
-            var snapshot = Snapshot(image: image)
-            if screenImage != nil, let filteredImage, let islandFrame {
-                Self.addPatch(to: &snapshot, from: filteredImage, islandFrame: islandFrame, scale: scale)
+            if let filteredImage {
+                self.finishWithCopiedFallback(filteredImage, displayID: displayID, number: number)
+                return
             }
-            self.finish(displayID, snapshot, number)
+            if !needsFiltered {
+                let filter = SCContentFilter(display: display, excludingWindows: self.islandWindows)
+                let configuration = self.filteredConfiguration(for: display, scale: scale)
+                SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { [weak self] image, _ in
+                    DispatchQueue.main.async {
+                        guard let self, self.running[displayID] == number else { return }
+                        guard let image else {
+                            self.displays[displayID] = nil
+                            self.finish(displayID, nil, number)
+                            return
+                        }
+                        self.finishWithCopiedFallback(image, displayID: displayID, number: number)
+                    }
+                }
+                return
+            }
+            // The display and window lists can be stale after a display change.
+            self.displays[displayID] = nil
+            self.finish(displayID, nil, number)
+        }
+    }
+
+    private func finishWithCopiedFallback(_ image: CGImage, displayID: CGDirectDisplayID, number: Int) {
+        Self.captureQueue.async { [weak self] in
+            let copied = Self.copy(of: image) ?? image
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.running[displayID] == number else { return }
+                self.finish(displayID, Snapshot(image: copied), number)
+            }
         }
     }
 
