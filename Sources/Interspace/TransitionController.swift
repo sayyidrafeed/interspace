@@ -114,8 +114,19 @@ final class TransitionController {
     private var refreshToken = 0
 
 
+    private struct PendingSkyLightJump {
+        let originSpaceID: UInt64
+        let targetIndex: Int
+        let targetSpaceID: UInt64
+        let submittedAt: CFTimeInterval
+    }
+
+    private static let skyLightConfirmTimeout: CFTimeInterval = 0.25
+
     private var instantSwipeActive = false
+    private var instantMissionControl = false
     private var instantUsesSkyLight = false
+    private var pendingSkyLightJump: PendingSkyLightJump?
     private var instantStepper = InstantStepper()
     private var instantPump: Timer?
 
@@ -136,6 +147,7 @@ final class TransitionController {
             return false
         }
         recognizer.onArm = { [weak self] in self?.arm() }
+        recognizer.onDisarm = { [weak self] in self?.disarm() }
         recognizer.onBegin = { [weak self] initialDX in self?.begin(initialDX: initialDX) }
         recognizer.onChange = { [weak self] dx in self?.change(dx) }
         recognizer.onEnd = { [weak self] velocity, cancelled in self?.end(velocity: velocity, cancelled: cancelled) }
@@ -187,34 +199,66 @@ final class TransitionController {
         AppSettings.shared.transition == .instant
     }
 
-    // Mission Control uses the no-overlay fast switch path so it stays live and never pollutes desktop snapshots.
-    private var usesInstantPath: Bool {
-        isInstant || MissionControl.isVisible
-    }
-
     private func arm() {
-        guard Config.captureOnTouchDown, !usesInstantPath, phase == .idle, !overlay.isVisible else { return }
+        guard Config.captureOnTouchDown, !isInstant, !MissionControl.isVisible, phase == .idle, !overlay.isVisible else { return }
         prepare()
     }
 
+    private func disarm() {
+        guard phase == .idle, !overlay.isVisible, !instantSwipeActive, instantPump == nil, pendingSkyLightJump == nil else { return }
+        captureToken += 1
+        captureFinished = false
+        captureFailed = false
+        captureStarted = 0
+        layout = nil
+    }
+
+    private func clearDesktopForMissionControl() {
+        captureToken += 1
+        captureFinished = false
+        captureFailed = false
+        captureStarted = 0
+        if phase != .idle || overlay.isVisible {
+            reset(allowRefresh: false)
+            lastSwitch = nil
+        } else if !instantSwipeActive, instantPump == nil, pendingSkyLightJump == nil {
+            layout = nil
+        }
+    }
+
     private func begin(initialDX: CGFloat) {
-        let inMissionControl = MissionControl.isVisible
-        if (isInstant || inMissionControl), phase == .idle, !overlay.isVisible {
-            if instantPump == nil {
+        if MissionControl.isVisible {
+            clearDesktopForMissionControl()
+            checkPendingSkyLight()
+            if instantPump == nil, pendingSkyLightJump == nil {
                 layout = currentLayout()
                 setBase(layout?.currentIndex ?? 0)
+                instantUsesSkyLight = Spaces.canJumpDirectly
             }
             guard let layout else {
                 instantSwipeActive = false
+                instantMissionControl = false
                 instantUsesSkyLight = false
                 return
             }
             instantSwipeActive = true
-            instantUsesSkyLight = inMissionControl && Spaces.canJumpDirectly
+            instantMissionControl = true
             let initialTravel = Self.progress(forFingerTravel: initialDX)
             if let wanted = instantStepper.begin(origin: baseIndex, spaceCount: layout.spaceIDs.count, initialTravel: initialTravel) {
                 advanceInstant(to: wanted)
             }
+            return
+        }
+
+        if isInstant, phase == .idle, !overlay.isVisible {
+            if instantPump == nil {
+                layout = currentLayout()
+                setBase(layout?.currentIndex ?? 0)
+            }
+            instantStepper.reset(origin: baseIndex)
+            instantSwipeActive = layout != nil
+            instantMissionControl = false
+            instantUsesSkyLight = false
             return
         }
 
@@ -264,18 +308,21 @@ final class TransitionController {
 
     /// A press of the shortcut for the space to the left (-1) or to the right (+1).
     func keyboardStep(_ direction: Int) {
-        guard isEnabled, direction != 0 else { return }
+        guard isEnabled, direction != 0, phase != .touring else { return }
 
-        let inMissionControl = MissionControl.isVisible
-        if isInstant || inMissionControl {
-            guard phase == .idle, !overlay.isVisible, !instantSwipeActive else { return }
+        if MissionControl.isVisible {
+            clearDesktopForMissionControl()
+            guard !instantSwipeActive else { return }
+            checkPendingSkyLight()
+            guard pendingSkyLightJump == nil else { return }
             if instantPump == nil {
                 guard let current = currentLayout() else { return }
                 self.layout = current
                 setBase(current.currentIndex)
+                instantUsesSkyLight = Spaces.canJumpDirectly
             }
             guard let layout else { return }
-            instantUsesSkyLight = inMissionControl && Spaces.canJumpDirectly
+            instantMissionControl = true
             let wanted = InstantStepper.clamp(baseIndex + direction, count: layout.spaceIDs.count)
             guard wanted != baseIndex else {
                 finishInstantIfDone()
@@ -283,6 +330,17 @@ final class TransitionController {
             }
             advanceInstant(to: wanted)
             finishInstantIfDone()
+            return
+        }
+
+        if isInstant {
+            guard phase == .idle, !overlay.isVisible, !instantSwipeActive, instantPump == nil,
+                  let layout = currentLayout()
+            else { return }
+            self.layout = layout
+            setBase(layout.currentIndex)
+            _ = postSwitch(direction)
+            self.layout = nil
             return
         }
 
@@ -412,16 +470,45 @@ final class TransitionController {
 
     private func advanceInstant(to wanted: Int) {
         if instantUsesSkyLight, let layout {
-            guard let live = Spaces.layout(for: layout.screen), live.spaceIDs == layout.spaceIDs else {
-                log.notice("the list of spaces changed during a gesture, no switch")
-                return
-            }
-            if Spaces.jumpToSpace(at: wanted, in: layout) {
-                baseIndex = wanted
-                dockIndex = wanted
+            checkPendingSkyLight()
+            if instantUsesSkyLight {
+                guard let live = Spaces.layout(for: layout.screen),
+                      live.spaceIDs == layout.spaceIDs,
+                      live.spaceIDs.indices.contains(live.currentIndex)
+                else {
+                    log.notice("the list of spaces changed during a gesture, no switch")
+                    return
+                }
+                if pendingSkyLightJump != nil {
+                    baseIndex = wanted
+                    startInstantPumpIfNeeded()
+                    return
+                }
+                let liveSpaceID = live.spaceIDs[live.currentIndex]
+                if liveSpaceID == layout.spaceIDs[wanted] {
+                    baseIndex = wanted
+                    dockIndex = wanted
+                    dockPostTime = 0
+                    lastSwitch = nil
+                    return
+                }
+                if Spaces.jumpToSpace(at: wanted, in: layout) {
+                    baseIndex = wanted
+                    dockIndex = live.currentIndex
+                    dockPostTime = 0
+                    pendingSkyLightJump = PendingSkyLightJump(
+                        originSpaceID: liveSpaceID,
+                        targetIndex: wanted,
+                        targetSpaceID: layout.spaceIDs[wanted],
+                        submittedAt: CACurrentMediaTime()
+                    )
+                    startInstantPumpIfNeeded()
+                    return
+                }
+                dockIndex = live.currentIndex
                 dockPostTime = 0
-                lastSwitch = (layout.displayUUID, layout.spaceIDs, wanted, CACurrentMediaTime())
-                return
+                lastSwitch = nil
+                instantUsesSkyLight = false
             }
         }
         baseIndex = wanted
@@ -429,11 +516,56 @@ final class TransitionController {
         startInstantPumpIfNeeded()
     }
 
+    private func checkPendingSkyLight() {
+        guard let pending = pendingSkyLightJump else { return }
+        guard let layout,
+              let live = Spaces.layout(for: layout.screen),
+              live.spaceIDs == layout.spaceIDs,
+              live.spaceIDs.indices.contains(live.currentIndex)
+        else {
+            pendingSkyLightJump = nil
+            instantUsesSkyLight = false
+            setBase(dockIndex)
+            return
+        }
+
+        let liveSpaceID = live.spaceIDs[live.currentIndex]
+        if liveSpaceID == pending.targetSpaceID {
+            pendingSkyLightJump = nil
+            dockIndex = pending.targetIndex
+            dockPostTime = 0
+            lastSwitch = nil
+            if baseIndex != dockIndex {
+                advanceInstant(to: baseIndex)
+            }
+            return
+        }
+
+        guard CACurrentMediaTime() - pending.submittedAt >= Self.skyLightConfirmTimeout else { return }
+        pendingSkyLightJump = nil
+        lastSwitch = nil
+        instantUsesSkyLight = false
+        if liveSpaceID != pending.originSpaceID {
+            setBase(live.currentIndex)
+            return
+        }
+        log.notice("SkyLight jump to index \(pending.targetIndex) was not confirmed; falling back to Dock")
+        dockIndex = live.currentIndex
+        dockPostTime = 0
+        pumpDock()
+    }
+
     private func startInstantPumpIfNeeded() {
-        guard instantPump == nil, dockIndex != baseIndex || dockPostTime > 0 else { return }
+        let needsPump = pendingSkyLightJump != nil
+            || dockIndex != baseIndex
+            || (instantMissionControl && dockPostTime > 0)
+        guard instantPump == nil, needsPump else { return }
         let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
             guard let self else { return }
-            self.pumpDock()
+            self.checkPendingSkyLight()
+            if self.pendingSkyLightJump == nil {
+                self.pumpDock()
+            }
             self.finishInstantIfDone()
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -441,14 +573,17 @@ final class TransitionController {
     }
 
     private func finishInstantIfDone() {
-        guard !instantSwipeActive else { return }
+        guard !instantSwipeActive, pendingSkyLightJump == nil else { return }
         if layout != nil {
             guard dockIndex == baseIndex else { return }
-            let dockSettled = dockPostTime == 0 || dockIsOn(dockIndex) || CACurrentMediaTime() - dockPostTime > 1.0
-            guard dockSettled else { return }
+            if instantMissionControl {
+                let dockSettled = dockPostTime == 0 || dockIsOn(dockIndex) || CACurrentMediaTime() - dockPostTime > 1.0
+                guard dockSettled else { return }
+            }
         }
         instantPump?.invalidate()
         instantPump = nil
+        instantMissionControl = false
         instantUsesSkyLight = false
         if phase == .idle, !overlay.isVisible {
             layout = nil
@@ -599,6 +734,13 @@ final class TransitionController {
 
     /// Reads the space list and starts the snapshot of the current space.
     private func prepare() {
+        if pendingSkyLightJump != nil || instantMissionControl {
+            pendingSkyLightJump = nil
+            instantMissionControl = false
+            instantUsesSkyLight = false
+            instantPump?.invalidate()
+            instantPump = nil
+        }
         refreshToken += 1
         captureToken += 1
         captureFinished = false
@@ -613,6 +755,17 @@ final class TransitionController {
         let spaceID = layout.spaceIDs[baseIndex]
         snapshotter.capture(screen: layout.screen, includeDock: AppSettings.shared.dockMovesWithSpace) { [weak self] snapshot in
             guard let self, token == self.captureToken else { return }
+            if MissionControl.isVisible {
+                self.captureFinished = false
+                self.captureFailed = false
+                self.captureStarted = 0
+                if self.phase != .idle || self.overlay.isVisible {
+                    self.reset(allowRefresh: false)
+                } else if !self.instantSwipeActive, self.instantPump == nil, self.pendingSkyLightJump == nil {
+                    self.layout = nil
+                }
+                return
+            }
             if let snapshot {
                 self.overlayIsBelowDock = !snapshot.includesDock
                 self.store(snapshot, for: spaceID)
@@ -1197,7 +1350,7 @@ final class TransitionController {
 
     // MARK: - Reset
 
-    private func reset() {
+    private func reset(allowRefresh: Bool = true) {
         if overlay.isVisible, phase != .revealing {
             log.notice("reset with the overlay visible in phase \(String(describing: self.phase), privacy: .public)")
         }
@@ -1212,7 +1365,7 @@ final class TransitionController {
         liveReady = false
         lastSample = nil
         refreshToken += 1
-        if switched, Config.refreshAfterSwitch, isEnabled {
+        if allowRefresh, switched, Config.refreshAfterSwitch, isEnabled {
             refreshCurrentSpace(refreshToken)
         }
         packFarImages(refreshToken)
@@ -1256,7 +1409,9 @@ final class TransitionController {
     /// Stops everything now, for example when the app is disabled in the middle of a swipe.
     private func abort() {
         instantSwipeActive = false
+        instantMissionControl = false
         instantUsesSkyLight = false
+        pendingSkyLightJump = nil
         instantPump?.invalidate()
         instantPump = nil
         captureToken += 1
