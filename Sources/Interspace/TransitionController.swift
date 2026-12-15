@@ -1024,8 +1024,12 @@ final class TransitionController {
         guard let layout, layout.spaceIDs.indices.contains(index),
               let live = Spaces.layout(for: layout.screen)
         else { return true }
-        return live.spaceIDs.indices.contains(live.currentIndex)
+        let landed = live.spaceIDs.indices.contains(live.currentIndex)
             && live.spaceIDs[live.currentIndex] == layout.spaceIDs[index]
+        if landed, live.displayUUID == layout.displayUUID {
+            delivery.settleDesktopPost(in: live)
+        }
+        return landed
     }
 
     // MARK: - Capture of every space
