@@ -33,6 +33,11 @@ final class SpaceSwitchDelivery {
         var observed: UInt64
         var intent: Intent = .none
         var flight: Flight?
+
+        var inputAnchor: UInt64 {
+            guard let flight, flight.origin == observed else { return observed }
+            return flight.target
+        }
     }
 
     private let now: () -> TimeInterval
@@ -74,11 +79,27 @@ final class SpaceSwitchDelivery {
         return true
     }
 
+    @discardableResult
+    func settleDesktopPost(in live: SpaceLayout) -> Bool {
+        guard let post = desktopPosts[live.displayUUID], live.spaceIDs.indices.contains(live.currentIndex)
+        else { return false }
+        let actual = live.spaceIDs[live.currentIndex]
+        if live.spaceIDs != post.layout.spaceIDs {
+            desktopPosts[live.displayUUID] = nil
+            return false
+        }
+        if actual != post.flight.origin {
+            desktopPosts[live.displayUUID] = nil
+        }
+        return actual == post.flight.target
+    }
+
     func beginSwipe(in layout: SpaceLayout, travel: CGFloat) {
         advance(on: layout) { mission, live in
             var stepper = InstantStepper()
-            let index = stepper.begin(origin: live.currentIndex, spaceCount: live.spaceIDs.count, initialTravel: travel)
-            mission.intent = .swipe(Swipe(stepper: stepper, target: live.spaceIDs[index ?? live.currentIndex]))
+            guard let origin = live.spaceIDs.firstIndex(of: mission.inputAnchor) else { return }
+            let index = stepper.begin(origin: origin, spaceCount: live.spaceIDs.count, initialTravel: travel)
+            mission.intent = .swipe(Swipe(stepper: stepper, target: live.spaceIDs[index ?? origin]))
         }
     }
 
@@ -110,9 +131,7 @@ final class SpaceSwitchDelivery {
                 targets = []
             }
             guard targets.count < Self.shortcutLimit else { return }
-            let actual = live.spaceIDs[live.currentIndex]
-            let inFlight = mission.flight.flatMap { $0.origin == actual ? $0.target : nil }
-            let previous = targets.last ?? inFlight ?? actual
+            let previous = targets.last ?? mission.inputAnchor
             guard let index = live.spaceIDs.firstIndex(of: previous),
                   live.spaceIDs.indices.contains(index + direction)
             else { return }
@@ -143,7 +162,7 @@ final class SpaceSwitchDelivery {
         var active = mission
         var live = active.flatMap { matchingLayout($0.layout) }
         if var previous = active {
-            let desktop = observeDesktopPosts(on: live, at: time)
+            let desktop = observeDesktopPost(on: previous.layout, live: live, at: time)
             observe(&previous, live: live, desktopArrived: desktop.arrived, at: time)
             if desktop.timedOut {
                 previous.intent = .none
@@ -159,8 +178,7 @@ final class SpaceSwitchDelivery {
             }
         }
         if active == nil, let requested, let observed = matchingLayout(requested) {
-            desktopPosts = desktopPosts.filter { $0.value.flight.deadline > time }
-            _ = observeDesktopPosts(on: observed, at: time)
+            _ = observeDesktopPost(on: requested, live: observed, at: time)
             live = observed
             active = Mission(layout: observed, observed: observed.spaceIDs[observed.currentIndex])
         }
@@ -170,7 +188,7 @@ final class SpaceSwitchDelivery {
             return
         }
         update(&next, live)
-        if next.flight == nil, desktopPosts.isEmpty {
+        if next.flight == nil, desktopPosts[live.displayUUID] == nil {
             deliver(&next, live: live)
         }
         if case .none = next.intent, next.flight == nil {
@@ -199,23 +217,16 @@ final class SpaceSwitchDelivery {
         }
     }
 
-    private func observeDesktopPosts(on live: SpaceLayout?, at time: TimeInterval) -> (arrived: Bool, timedOut: Bool) {
-        var arrived = false
-        var timedOut = false
-        desktopPosts = desktopPosts.filter { display, post in
-            let sameDisplay = live?.displayUUID == display
-            let observed = sameDisplay ? live : matchingLayout(post.layout)
-            if let observed, observed.spaceIDs[observed.currentIndex] == post.flight.target {
-                arrived = arrived || sameDisplay
-                return false
-            }
-            if time >= post.flight.deadline {
-                timedOut = true
-                return false
-            }
-            return true
-        }
-        return (arrived, timedOut)
+    private func observeDesktopPost(
+        on layout: SpaceLayout, live: SpaceLayout?, at time: TimeInterval
+    ) -> (arrived: Bool, timedOut: Bool) {
+        let display = layout.displayUUID
+        guard let post = desktopPosts[display] else { return (false, false) }
+        let observed = live ?? read(post.layout)
+        let arrived = observed.flatMap { $0.displayUUID == display ? settleDesktopPost(in: $0) : nil } ?? false
+        guard desktopPosts[display] != nil, time >= post.flight.deadline else { return (arrived, false) }
+        desktopPosts[display] = nil
+        return (false, true)
     }
 
     private func deliver(_ mission: inout Mission, live: SpaceLayout) {
